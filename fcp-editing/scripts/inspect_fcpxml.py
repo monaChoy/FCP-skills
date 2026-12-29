@@ -2,10 +2,12 @@
 
 import argparse
 from collections import Counter
+from difflib import SequenceMatcher
 from fractions import Fraction
 from itertools import zip_longest
 from pathlib import Path
 import reprlib
+from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from check_export import read_srt
@@ -30,6 +32,17 @@ def time_value(node, key):
     return Fraction(value.rstrip("s"))
 
 
+def media_files(root):
+    """Map asset IDs to local original-media paths, or None when not given."""
+    files = {}
+    for asset in root.findall("./resources/asset"):
+        rep = asset.find("media-rep[@kind='original-media']")
+        url = urlsplit(rep.get("src", "") if rep is not None else "")
+        local = url.scheme == "file" and url.netloc in ("", "localhost") and url.path
+        files[asset.attrib["id"]] = Path(unquote(url.path)) if local else None
+    return files
+
+
 def timeline(root):
     """Yield project-relative (start, end, node, parent) for a spine and direct connections."""
     sequences = root.findall(".//project/sequence")
@@ -48,7 +61,7 @@ def timeline(root):
 
 
 def media_time(clip, elapsed):
-    """Map time since clip in-point to a media time, only for known points or linear spans."""
+    """Return media timecode. Subtract the asset start for a zero-based file position."""
     local = time_value(clip, "start") + elapsed
     if clip.find("timeMap") is None:
         return local
@@ -65,7 +78,7 @@ def media_time(clip, elapsed):
 
 
 def subtitle_diff(root, srt, lane, frame, start=0, end=None):
-    """Compare a single title lane with zero-based SRT; return differing cue numbers and rows."""
+    """Yield (SRT position, XML row, SRT cue); None marks a missing counterpart."""
     rows = []
     for a, b, node, _ in timeline(root):
         if node.tag != "title" or node.get("lane") != str(lane):
@@ -75,17 +88,30 @@ def subtitle_diff(root, srt, lane, frame, start=0, end=None):
             b = min(b, end)
         if a < b:
             rows.append((a - start, b - start, title_text(node).replace("\n", "")))
+    cues = read_srt(srt)
+    # Keep explicit SRT splits between identical lines, but join titles split by edits.
+    splits = [(right[0], right[2]) for left, right in zip(cues, cues[1:]) if left[2] == right[2]]
+    seam = min(frame, Fraction(1, 1000))
     merged = []
     for a, b, text in sorted(rows):
-        if merged and merged[-1][2] == text and merged[-1][1] == a:
+        if (merged and merged[-1][2] == text and abs(merged[-1][1] - a) <= seam
+                and not any(t == text and abs(cut - a) <= frame for cut, t in splits)):
             merged[-1] = (merged[-1][0], b, text)
         else:
             merged.append((a, b, text))
-    cues = read_srt(srt)
-    for index, (xml, cue) in enumerate(zip_longest(merged, cues), 1):
-        if (xml is None or cue is None or xml[2] != cue[2]
-                or max(abs(xml[0] - cue[0]), abs(xml[1] - cue[1])) > frame):
-            yield index, xml, cue
+
+    # Wording anchors the comparison after edits. Repeated takes need a time tie-breaker.
+    counts = Counter(t for _, _, t in merged) | Counter(t for _, _, t in cues)
+
+    def keys(items):
+        return [(t, round(a, 3) if counts[t] > 1 else None) for a, _, t in items]
+
+    alignment = SequenceMatcher(None, keys(merged), keys(cues), autojunk=False)
+    for _, i, j, k, m in alignment.get_opcodes():
+        for index, (xml, cue) in enumerate(zip_longest(merged[i:j], cues[k:m]), k + 1):
+            if (xml is None or cue is None or xml[2] != cue[2]
+                    or max(abs(xml[0] - cue[0]), abs(xml[1] - cue[1])) > frame):
+                yield index, xml, cue
 
 
 def show_rows(rows, limit):
@@ -158,6 +184,7 @@ def main():
                         f"duration={sequence.get('duration', '-')} "
                         f"tcStart={sequence.get('tcStart', '-')}")
             if args.titles or args.text is not None or args.lane is not None:
+                prefix = f"{identity} | "
                 for title in sequence.iter("title"):
                     lane = title.get("lane")
                     caption = title_text(title)
@@ -168,10 +195,11 @@ def main():
                     bounds = title_range(title)
                     stored_range = "–".join(map(format_time, bounds)) if bounds else "-"
                     owner = parent_of[title]
-                    rows.append(f"{identity} | lane={lane or '-'} stored={stored_range} "
+                    rows.append(f"{prefix}lane={lane or '-'} stored={stored_range} "
                                 f"parent={owner.tag}:{owner.get('name', '-')!r} "
                                 f"parent_offset={owner.get('offset', '-')} "
                                 f"parent_start={owner.get('start', '-')} | {caption!r}")
+                    prefix = "  "
             else:
                 rows.append(identity)
                 for clip in sequence.findall("./spine/*"):

@@ -48,8 +48,10 @@ def read_srt(path):
         except ValueError as exc:
             errors.append(f"{path.name}: cue {index}: {exc}")
             continue
-        if not previous_end <= start < end:
-            errors.append(f"{path.name}: cue {index} overlap, reversed time or outside export")
+        if start >= end:
+            errors.append(f"{path.name}: cue {index} {lines[1]}: duration must be positive")
+        elif start < previous_end:
+            errors.append(f"{path.name}: cue {index} {lines[1]}: overlaps previous cue")
         previous_end = end
         cues.append((Fraction(start, 1000), Fraction(end, 1000), text))
     if errors:
